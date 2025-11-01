@@ -73,3 +73,117 @@ $ valgrind --leak-check=full ./a.out
 > Any implementation of curses must not free the memory associated with a screen, since (even after calling endwin), it must be available for use in the next call to refresh. There are also chunks of memory held for performance reasons. That makes it hard to analyze curses applications for memory leaks. To work around this, one can build a debugging version of the ncurses library which frees those chunks which it can, and provides these functions to free all of the memory allocated by the ncurses library.
 - 出典: [_nc_free_and_exit(3) - Linux man page](https://linux.die.net/man/3/_nc_free_and_exit)
 
+---
+
+# このメモリリークにどう対応すべきか
+
+## 結論: 基本的には無視すべき
+
+ncursesライブラリによるメモリリークは、**ほとんどのケースで無視して問題ありません**。理由は以下の通りです:
+
+### 1. 実害がない
+- プログラム終了時にOSがすべてのメモリを回収する
+- アプリケーション実行中にメモリ使用量が増え続けるわけではない
+- ncursesが意図的にパフォーマンスのために保持しているメモリである
+
+### 2. ncursesの設計思想
+上記のマニュアルに記載されている通り、ncursesは意図的に以下の理由でメモリを解放しません:
+- `endwin()` 後も `refresh()` を再度呼び出せるようにするため
+- パフォーマンス向上のため
+
+つまり、これは**バグではなく仕様**です。
+
+## 対応が必要なケース
+
+以下のような特殊なケースでは対応を検討すべきです:
+
+### 1. 長時間実行されるデーモンプロセス
+ncursesの初期化と終了を繰り返す場合、メモリが蓄積する可能性があります。ただし、2048ゲームのような通常のアプリケーションでは該当しません。
+
+### 2. メモリリークチェックを厳格に行う必要がある場合
+CI/CDパイプラインでvalgrindチェックを必須にしている場合など。
+
+### 3. 他のメモリリークを見つけたい場合
+ncursesのリークノイズにより、自分のコードのリークが埋もれてしまう可能性があります。
+
+## 対応方法
+
+対応が必要な場合、以下の3つの選択肢があります:
+
+### オプション1: デバッグ用関数を使用する (非推奨)
+
+```c
+#include <ncurses.h>
+
+#ifdef NCURSES_VERSION
+extern void _nc_freeall(void);
+#endif
+
+int main() {
+    initscr();
+    // ... ゲームロジック ...
+    endwin();
+
+#ifdef NCURSES_VERSION
+    _nc_freeall();  // デバッグ時のみメモリを解放
+#endif
+}
+```
+
+**デメリット:**
+- `_nc_freeall()` は公式APIではなく、内部関数
+- 移植性に問題がある可能性
+- 将来のバージョンで削除される可能性
+
+### オプション2: Valgrindサプレッションファイルを使用する (推奨)
+
+`ncurses.supp` というファイルを作成:
+```
+{
+   ncurses_leak
+   Memcheck:Leak
+   ...
+   obj:*/libncurses.so.*
+}
+{
+   ncurses_leak_tinfo
+   Memcheck:Leak
+   ...
+   obj:*/libtinfo.so.*
+}
+```
+
+実行時に指定:
+```sh
+valgrind --leak-check=full --suppressions=ncurses.supp ./a.out
+```
+
+**メリット:**
+- コードを変更しなくて良い
+- 自分のコードのリークは検出できる
+- 標準的な対応方法
+
+### オプション3: 何もしない (最も推奨)
+
+通常のアプリケーションでは、このリークを無視するのが最も現実的です。
+
+```sh
+# 自分のコードのメモリリークチェック時は、ncursesのリークは目視で無視する
+valgrind --leak-check=full ./2048
+```
+
+## 本プロジェクトでの方針
+
+本プロジェクト(2048ゲーム)では、**オプション3(何もしない)** を採用します。
+
+理由:
+- プログラム終了時にOSがメモリを回収するため実害がない
+- アプリケーションの性質上、長時間実行し続けることはない
+- コードの可読性・保守性を優先する
+- ncursesライブラリの仕様に従う
+
+開発者がvalgrindでメモリリークチェックを行う際は、ncursesに起因するリークは無視し、**自分が書いたコードのリークのみに注目**してください。
+
+## 参考資料
+- [ncurses FAQ - Memory Leaks](https://invisible-island.net/ncurses/ncurses.faq.html#config_leaks)
+- [_nc_free_and_exit(3) - Linux man page](https://linux.die.net/man/3/_nc_free_and_exit)
